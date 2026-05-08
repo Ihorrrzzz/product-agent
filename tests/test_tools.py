@@ -34,6 +34,11 @@ def test_product_search_respects_category_filter():
     assert all(h.product.category == "fitness" for h in hits)
 
 
+def test_product_search_no_match_returns_empty():
+    hits = product_search("zxqv unicorn moon-rocks")
+    assert hits == []
+
+
 def test_product_search_handler_shape():
     out = run_tool("product_search", {"query": "headphones", "limit": 3})
     assert "hits" in out
@@ -80,6 +85,14 @@ def test_quality_check_catches_short_summary():
     result = quality_check(draft, known_prices=[399.0])
     assert not result.passed
     assert any(i.code == "summary_too_short" for i in result.issues)
+
+
+def test_quality_check_catches_hallucinated_price():
+    draft = _good_draft()
+    draft["price_note"] = "Listed at $1234.56 retail"
+    result = quality_check(draft, known_prices=[399.0])
+    assert not result.passed
+    assert any(i.code == "hallucinated_price" for i in result.issues)
 
 
 def test_quality_check_accepts_real_price_with_dollar_sign():

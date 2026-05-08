@@ -1,7 +1,8 @@
 """Agent tools.
 
-Each tool is a small callable with an attached JSON schema. We keep them
-dependency-light so the unit tests stay fast.
+Each tool is a small callable with an attached JSON schema. The orchestrator
+adapts the schema to whatever shape the model SDK wants (currently OpenAI).
+We keep them dependency-light so the unit tests stay fast.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .models import (
     Product,
@@ -60,11 +61,16 @@ def _score(product: Product, query_tokens: set[str], category: str | None) -> fl
     )
     p_tokens = _tokens(haystack)
     overlap = len(query_tokens & p_tokens)
-    if overlap == 0 and category and category.lower() not in product.category.lower():
+    category_match = bool(
+        category
+        and category.lower() in (product.category.lower(), (product.subcategory or "").lower())
+    )
+    if overlap == 0 and not category_match:
         return 0.0
     score = float(overlap)
-    if category and category.lower() in (product.category.lower(), (product.subcategory or "").lower()):
+    if category_match:
         score += 2.0
+    # Mild boost so well-reviewed items float when scores tie
     if product.rating:
         score += min(product.rating / 10.0, 0.5)
     return score
@@ -131,6 +137,7 @@ _KNOWN_HOST = "example-shop.test"
 
 
 def web_fetch_mock(url: str) -> WebFetchResult:
+    """Mock fetcher. Recognizes our example shop URLs and synthesizes a page-like blob."""
     matched = _KNOWN_HOST in url
     title = url
     excerpt = "No content available for this URL."
@@ -189,7 +196,9 @@ WEB_FETCH = ToolSpec(
 
 # ---------- quality check ----------
 
-_PRICE_RE = re.compile(r"\$?\s?(\d{1,5}(?:\.\d{1,2})?)")
+# Require an explicit $ so we don't false-positive on numbers inside product names
+# like "QuietComfort 45". Editorial copy uses $ for prices anyway.
+_PRICE_RE = re.compile(r"\$\s?(\d{1,5}(?:\.\d{1,2})?)")
 MIN_SUMMARY_CHARS = 80
 REQUIRED_TOP_LEVEL = {
     "headline",
@@ -207,6 +216,7 @@ REQUIRED_TOP_LEVEL = {
 def quality_check(draft: dict, known_prices: list[float] | None = None) -> QualityCheckResult:
     issues: list[QualityIssue] = []
 
+    # required fields
     missing = REQUIRED_TOP_LEVEL - set(draft.keys())
     for key in sorted(missing):
         issues.append(QualityIssue(code="missing_field", message=f"required field '{key}' is missing"))
@@ -238,6 +248,8 @@ def quality_check(draft: dict, known_prices: list[float] | None = None) -> Quali
     if not found_prices:
         issues.append(QualityIssue(code="no_price_in_note", message="price_note must mention a numeric price"))
     elif known_prices is not None:
+        # Catch hallucinated numbers — every price the model wrote down
+        # should be within $1 of a real price we surfaced during research.
         for p in found_prices:
             if not any(abs(p - kp) <= 1.0 for kp in known_prices):
                 issues.append(
