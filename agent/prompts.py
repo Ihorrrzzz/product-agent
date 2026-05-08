@@ -53,3 +53,11 @@ Hard rules:
 - Only mention prices that appear in the research summary. Do not invent numbers.
 - If research is thin, set confidence to "low" and say so in the summary.
 - Output ONLY the JSON object. No markdown fences, no commentary."""
+
+
+REFINE_SYSTEM = """You are revising a product recommendation draft.
+
+You will receive the original draft as JSON plus a list of validation issues
+that must be fixed. Return the corrected JSON object using the same schema.
+Do not introduce new prices that weren't in the original research. Output
+ONLY the JSON object."""

@@ -4,7 +4,8 @@ The pipeline is:
   1. parse + validate the request (programmatic, no LLM)
   2. research — model with tool use loop (search + mock fetch)
   3. draft   — model returns one JSON object
-  4. assemble final AgentResult
+  4. quality check — programmatic; refine once if it fails
+  5. assemble final AgentResult
 
 Built against the OpenAI Chat Completions API.
 """
@@ -25,11 +26,12 @@ from .logger import RunLogger
 from .models import (
     AgentInput,
     AgentResult,
+    QualityCheckResult,
     Recommendation,
     ToolCallLog,
 )
-from .prompts import DRAFT_SYSTEM, RESEARCH_SYSTEM
-from .tools import PRODUCT_SEARCH, WEB_FETCH, run_tool
+from .prompts import DRAFT_SYSTEM, REFINE_SYSTEM, RESEARCH_SYSTEM
+from .tools import PRODUCT_SEARCH, QUALITY_CHECK, WEB_FETCH, run_tool, quality_check
 
 
 DEFAULT_MODEL = os.getenv("AGENT_MODEL", "gpt-4o-mini")
@@ -54,6 +56,8 @@ def parse_input(raw: str) -> AgentInput:
     if _URL_RE.match(text):
         return AgentInput(raw=raw, kind="url", value=text)
 
+    # Heuristic: a single word looks like a category, multi-word reads as a keyword query.
+    # Both go through the same research path; the distinction is mostly for logging.
     kind = "category" if " " not in text else "keyword"
     return AgentInput(raw=raw, kind=kind, value=text.lower())
 
@@ -83,17 +87,20 @@ def _call_with_retry(fn, log: RunLogger, label: str, cfg: RetryConfig = RetryCon
         except _RETRYABLE as exc:
             last_err = exc
             delay = min(cfg.base_delay * (2 ** (attempt - 1)), cfg.max_delay)
-            delay = delay * (0.5 + random.random() / 2)
+            delay = delay * (0.5 + random.random() / 2)  # jitter
             log.warn(f"{label}.retry", attempt=attempt, error=str(exc), sleep_s=round(delay, 2))
             if attempt == cfg.max_attempts:
                 break
             time.sleep(delay)
         except openai.APIStatusError as exc:
+            # 4xx that aren't rate limits won't get better — fail fast.
             log.error(f"{label}.fatal", status=getattr(exc, "status_code", None), error=str(exc))
             raise
     assert last_err is not None
     raise last_err
 
+
+# ---------- tool spec adapter ----------
 
 def _tool_to_openai(spec) -> dict:
     return {
@@ -105,6 +112,8 @@ def _tool_to_openai(spec) -> dict:
         },
     }
 
+
+# ---------- orchestrator ----------
 
 class Orchestrator:
     def __init__(
@@ -135,34 +144,47 @@ class Orchestrator:
         tool_logs: list[ToolCallLog] = []
 
         with log.timed("research") as t:
-            research_summary = self._research(parsed, log, tool_logs)
+            research_summary, known_prices = self._research(parsed, log, tool_logs)
             t["tool_calls"] = len(tool_logs)
 
         with log.timed("draft"):
             draft = self._draft(parsed, research_summary, log)
+
+        check = quality_check(draft, known_prices=known_prices)
+        log.event("quality.checked", passed=check.passed, issues=[i.code for i in check.issues])
+
+        if not check.passed:
+            with log.timed("refine"):
+                draft = self._refine(draft, check, log)
+                check = quality_check(draft, known_prices=known_prices)
+                log.event("quality.rechecked", passed=check.passed, issues=[i.code for i in check.issues])
 
         recommendation = self._coerce_recommendation(draft, log)
 
         result = AgentResult(
             input=parsed,
             recommendation=recommendation,
+            quality=check,
             tool_calls=tool_logs,
             duration_ms=int((time.perf_counter() - t_start) * 1000),
         )
         log.event("run.done", duration_ms=result.duration_ms, has_recommendation=recommendation is not None)
         return result
 
+    # ---------- stages ----------
+
     def _research(
         self,
         parsed: AgentInput,
         log: RunLogger,
         tool_logs: list[ToolCallLog],
-    ) -> str:
+    ) -> tuple[str, list[float]]:
         tools = [_tool_to_openai(PRODUCT_SEARCH), _tool_to_openai(WEB_FETCH)]
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": RESEARCH_SYSTEM},
             {"role": "user", "content": self._research_user_message(parsed)},
         ]
+        known_prices: list[float] = []
         last_text = ""
 
         for step in range(1, self.max_research_steps + 1):
@@ -180,6 +202,7 @@ class Orchestrator:
             last_text = msg.content or ""
             tool_calls = list(msg.tool_calls or [])
 
+            # Append the assistant turn verbatim so the next call can resolve tool refs.
             messages.append(
                 {
                     "role": "assistant",
@@ -197,7 +220,7 @@ class Orchestrator:
 
             if not tool_calls:
                 log.event("research.complete", steps=step, summary_chars=len(last_text))
-                return last_text
+                return last_text, known_prices
 
             for tc in tool_calls:
                 t0 = time.perf_counter()
@@ -227,6 +250,11 @@ class Orchestrator:
                     error=is_error,
                 )
 
+                if tc.function.name == "product_search" and not is_error:
+                    for hit in output.get("hits", []):
+                        if isinstance(hit.get("price"), (int, float)):
+                            known_prices.append(float(hit["price"]))
+
                 messages.append(
                     {
                         "role": "tool",
@@ -236,7 +264,7 @@ class Orchestrator:
                 )
 
         log.warn("research.budget_exhausted", steps=self.max_research_steps)
-        return last_text
+        return last_text, known_prices
 
     def _draft(self, parsed: AgentInput, research_summary: str, log: RunLogger) -> dict:
         user = (
@@ -260,6 +288,30 @@ class Orchestrator:
         )
         return _parse_json_object(response.choices[0].message.content or "")
 
+    def _refine(self, draft: dict, check: QualityCheckResult, log: RunLogger) -> dict:
+        issues_md = "\n".join(f"- [{i.code}] {i.message}" for i in check.issues)
+        user = (
+            f"Current draft:\n{json.dumps(draft, indent=2)}\n\n"
+            f"Validation issues to fix:\n{issues_md}\n\n"
+            "Return the corrected JSON object."
+        )
+        response = _call_with_retry(
+            lambda: self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": REFINE_SYSTEM},
+                    {"role": "user", "content": user},
+                ],
+                response_format={"type": "json_object"},
+                max_tokens=1500,
+            ),
+            log,
+            label="refine.api",
+        )
+        return _parse_json_object(response.choices[0].message.content or "")
+
+    # ---------- helpers ----------
+
     @staticmethod
     def _research_user_message(parsed: AgentInput) -> str:
         if parsed.kind == "url":
@@ -282,10 +334,13 @@ class Orchestrator:
             return None
 
 
+# ---------- module-level helpers ----------
+
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 
 def _parse_json_object(text: str) -> dict:
+    """Pull a JSON object out of a model response, even if it sneaks in a code fence."""
     text = text.strip()
     fenced = _FENCE_RE.match(text)
     if fenced:
@@ -308,4 +363,6 @@ def _summarize_tool_output(tool_name: str, output: dict) -> str:
         return f"{len(hits)} hits" + (f": {names}" if names else "")
     if tool_name == "web_fetch_mock":
         return f"{output.get('title', '?')[:60]} ({len(output.get('excerpt', ''))} chars)"
+    if tool_name == "quality_check":
+        return f"passed={output.get('passed')} issues={len(output.get('issues', []))}"
     return "ok"
