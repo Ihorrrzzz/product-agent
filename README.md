@@ -1,3 +1,5 @@
+> ⚠️ Submitted as a test assignment. All rights reserved — see LICENSE.
+
 # product-agent
 
 An AI agent that drafts product recommendations for a social shopping
