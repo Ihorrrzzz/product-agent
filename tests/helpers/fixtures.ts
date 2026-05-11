@@ -1,0 +1,100 @@
+import { Product } from '../../src/catalog/types';
+
+export const SAMPLE_PRODUCTS: Product[] = [
+  {
+    id: 'p-001',
+    name: 'Sony WH-1000XM5',
+    brand: 'Sony',
+    category: 'audio',
+    subcategory: 'over-ear-headphones',
+    price: 399.0,
+    currency: 'USD',
+    rating: 4.6,
+    review_count: 12840,
+    description:
+      'Wireless over-ear ANC headphones with 30h battery and adaptive noise cancellation.',
+    features: ['active-noise-cancellation', '30h-battery', 'multipoint-bluetooth', 'ldac'],
+    url: 'https://example-shop.test/p/sony-wh-1000xm5',
+  },
+  {
+    id: 'p-002',
+    name: 'Apple AirPods Pro 2',
+    brand: 'Apple',
+    category: 'audio',
+    subcategory: 'earbuds',
+    price: 249.0,
+    currency: 'USD',
+    rating: 4.7,
+    review_count: 21560,
+    description: 'In-ear wireless earbuds with H2 chip, ANC, and adaptive transparency mode.',
+    features: ['active-noise-cancellation', 'spatial-audio', 'usb-c', 'ipx4'],
+    url: 'https://example-shop.test/p/airpods-pro-2',
+  },
+  {
+    id: 'p-003',
+    name: 'Bose QuietComfort 45',
+    brand: 'Bose',
+    category: 'audio',
+    subcategory: 'over-ear-headphones',
+    price: 329.0,
+    currency: 'USD',
+    rating: 4.5,
+    review_count: 8330,
+    description: 'Lightweight ANC over-ear headphones tuned for long listening sessions.',
+    features: ['active-noise-cancellation', '24h-battery', 'aware-mode'],
+    url: 'https://example-shop.test/p/bose-qc45',
+  },
+  {
+    id: 'p-004',
+    name: 'Therabody Theragun Pro',
+    brand: 'Therabody',
+    category: 'fitness',
+    subcategory: 'recovery',
+    price: 599.0,
+    currency: 'USD',
+    rating: 4.6,
+    review_count: 4210,
+    description: 'Professional-grade percussive therapy device with rotating arm.',
+    features: ['rotating-arm', '5-speeds', '150min-battery'],
+    url: 'https://example-shop.test/p/theragun-pro',
+  },
+  {
+    id: 'p-005',
+    name: 'Hyperice Hypervolt 2',
+    brand: 'Hyperice',
+    category: 'fitness',
+    subcategory: 'recovery',
+    price: 299.0,
+    currency: 'USD',
+    rating: 4.5,
+    review_count: 7890,
+    description: 'Quiet percussion massager with three speeds and pressure sensor.',
+    features: ['quiet-glide', '3-speeds', '180min-battery'],
+    url: 'https://example-shop.test/p/hypervolt-2',
+  },
+];
+
+export function goodDraft(): Record<string, unknown> {
+  return {
+    headline: 'Sony WH-1000XM5: best-in-class ANC for office focus',
+    target_product_id: 'p-001',
+    target_product_name: 'Sony WH-1000XM5',
+    category: 'audio',
+    summary:
+      'The Sony WH-1000XM5 are the strongest pick for office use given their adaptive ANC, ' +
+      '30-hour battery and reliable multipoint Bluetooth.',
+    pros: ['class-leading ANC', '30 hour battery', 'multipoint pairing'],
+    cons: ['case is bulkier than competitors'],
+    best_for: ['open-plan offices', 'frequent travelers'],
+    competitors: [
+      {
+        product_id: 'p-003',
+        name: 'Bose QuietComfort 45',
+        price: 329.0,
+        notable: 'lighter fit',
+      },
+    ],
+    price_note: 'Listed at $399 USD on our catalog',
+    confidence: 'high',
+  };
+}
