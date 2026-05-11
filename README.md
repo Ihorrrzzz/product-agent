@@ -1,9 +1,9 @@
 # product-agent
 
 An AI agent that drafts product recommendations for a social shopping
-platform. You feed it a product category, a keyword, or a URL from the
-catalog, and it returns a structured recommendation that an editor can
-publish or revise.
+platform, exposed as a small Fastify + TypeScript HTTP API. You feed it a
+product category, a keyword, or a URL from the catalog, and it returns a
+structured recommendation that an editor can publish or revise.
 
 ## 1. Problem statement
 
@@ -25,6 +25,7 @@ typing prices into a doc.
 ## 2. What the agent does
 
 In scope:
+
 - Take a product category (e.g. "noise cancelling headphones"), a
   keyword, or a catalog URL.
 - Search the local product knowledge base, optionally fetch a specific
@@ -34,13 +35,14 @@ In scope:
   confidence label.
 - Validate the draft against editorial rules and refine once if it
   fails.
-- Log every step, tool call, and decision as JSON-line events.
+- Log every step, tool call, and decision as JSON events.
 
 Out of scope:
+
 - Posting to the live site. The agent stops at "draft + structured
   output". Publishing is a human action.
 - Real web crawling. `web_fetch_mock` is intentionally mocked so the
-  test assignment is reproducible offline.
+  project is reproducible offline.
 - Multi-product comparison articles. The agent picks one target product
   and lists competitors as references, not full comparisons.
 - Personalization based on user history. Out of scope for v0.
@@ -48,18 +50,17 @@ Out of scope:
 ## 3. Business cases covered
 
 1. **Category brief.** Editor gets assigned "best ANC headphones for
-   office work". They run `python main.py "noise cancelling headphones
-   for office use"` and get a draft they can edit in 5 minutes instead
-   of 30.
+   office work". They POST that query and get a draft they can edit in
+   5 minutes instead of 30.
 2. **Single-product write-up.** Vendor sends a URL of a product they
    want featured. Agent fetches it, surfaces 2-3 competitors from the
    catalog, and drafts the comparison.
 3. **Affiliate refresh.** Quarterly, every published recommendation
-   gets re-run to refresh prices and competitor lists. Quality check
-   surfaces any items where the price changed too much.
+   gets re-run to refresh prices and competitor lists. The quality
+   check surfaces any items where the price changed too much.
 4. **Long-tail coverage.** Categories that don't get enough editor time
-   (drinkware, fleece jackets) at least get a passable first draft, so
-   the catalog doesn't have empty landing pages.
+   at least get a passable first draft, so the catalog doesn't have
+   empty landing pages.
 5. **Newsletter blurbs.** The structured output (headline + 2-sentence
    summary + price) feeds straight into a newsletter template without
    re-editing.
@@ -68,10 +69,10 @@ Out of scope:
 
 ```
                 +---------------------------+
-   user input ->|       parse_input         |
+   POST /recs ->|       parse_input         |
                 +-------------+-------------+
                               |
-                       (refused?)----yes-->  refusal result
+                       (refused?)----yes--> 422 agent_refused
                               |no
                               v
                 +---------------------------+        +-------------------+
@@ -94,131 +95,230 @@ Out of scope:
                        |             |
                        v             v
                 +---------------------------+
-                |       AgentResult         |
+                |   200 AgentResult         |
                 |  (recommendation + log)   |
                 +---------------------------+
 ```
 
-Files:
-- `agent/orchestrator.py` — pipeline + retries with exponential backoff.
-- `agent/tools.py` — `product_search`, `web_fetch_mock`, `quality_check`.
-- `agent/models.py` — Pydantic models for input, draft, output, logs.
-- `agent/prompts.py` — system prompts for research, draft, refine.
-- `agent/logger.py` — JSON-line logger keyed by `run_id`.
-- `data/products.json` — 18-entry catalog.
-- `main.py` — CLI entry point.
+Layered structure (production-shaped):
+
+```
+src/
+  api/                 # HTTP layer (Fastify): routes, middleware, DTOs
+    routes/            # health, recommendations, products
+    middleware/        # error handler, request logger
+    dtos/              # Zod schemas for request/response shapes
+    server.ts          # composition root for the HTTP server
+  agent/               # planning + tool-using agent (no Fastify imports)
+    orchestrator.ts    # multi-step research -> draft -> quality -> refine
+    parser.ts          # input parsing + JSON-from-LLM extraction
+    prompts.ts         # system prompts per stage (versionable)
+    retry.ts           # exponential backoff for retryable LLM errors
+    llm/openaiProvider.ts  # OpenAIProvider implements LLMProvider
+    types.ts           # LLMProvider, LLMMessage, Recommendation, etc.
+  tools/               # agent tools — pure functions over the catalog
+    productSearch.ts
+    webFetchMock.ts
+    qualityCheck.ts
+    types.ts
+    index.ts           # buildToolRegistry(catalog)
+  catalog/             # data layer
+    types.ts           # Product schema (Zod), CatalogRepository interface
+    repository.ts      # JsonFileCatalogRepository, InMemoryCatalogRepository
+  config/env.ts        # Zod-validated environment config
+  logger.ts            # structured logger (pino)
+  index.ts             # process entry point: wires everything together
+data/
+  products.json        # 32-product fixture across audio, wearables,
+                       # computing, home, fitness
+tests/
+  unit/                # parser, productSearch, qualityCheck, orchestrator
+  integration/         # health, products, recommendations (Fastify inject)
+  helpers/             # FakeLLM + product fixtures
+```
+
+Key design choices:
+
+- The orchestrator depends on the `LLMProvider` interface, not on the
+  OpenAI SDK. The `OpenAIProvider` is the only file that imports the
+  `openai` package. Swapping in a different model vendor (or a mock for
+  tests) does not touch agent logic.
+- Tools take a `CatalogRepository`, not a file path. The same tool
+  works against a JSON fixture, a future Postgres-backed repo, or an
+  in-memory repo for tests.
+- Request validation lives at the API boundary (`dtos/`). The agent
+  itself trusts that its inputs are well-formed and focuses on the
+  business logic.
+- Errors are mapped to specific status codes by a single error handler:
+  400 for validation, 422 for agent refusals, 502 for upstream LLM
+  failures, 500 for everything else.
 
 ## 5. Setup
 
-Requires Python 3.11+.
+Requires Node.js 20+.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+npm install
 cp .env.example .env
-# put a real key in .env:
+# put a real key in .env when you're ready to hit OpenAI:
 # OPENAI_API_KEY=sk-...
 ```
 
-Then:
+Scripts:
 
-```bash
-python main.py "noise cancelling headphones for office use"
-```
-
-Optional env vars:
-- `AGENT_MODEL` — override the OpenAI model (default `gpt-4o-mini`).
-- `AGENT_MAX_RESEARCH_STEPS` — cap on tool-use turns during research (default `6`).
-- `AGENT_LOG_LEVEL` — log level for the JSON logger (default `INFO`).
-
-## 6. How to test / verify
-
-Unit tests don't need an API key — the orchestrator test fakes the
-OpenAI client.
-
-```bash
-pytest -q
-```
-
-What's covered:
-- `tests/test_tools.py` — every tool, plus the input schema shape.
-- `tests/test_orchestrator.py` — input parsing, JSON extraction
-  edge cases, an end-to-end happy path with a faked client, and a
-  refine-on-bad-draft path.
-
-Manual scenarios I've used:
-
-| Input | What should happen |
+| Command | What it does |
 | --- | --- |
-| `"noise cancelling headphones for office use"` | Multi-step research, Sony/Bose/Apple surface, draft passes quality check first try. |
-| `"https://example-shop.test/p/sony-wh-1000xm5"` | Agent fetches the URL first, then searches for similar items. |
-| `"  "` | Refused, never hits the model. |
-| `"asdfasdf"` | Refused as gibberish, never hits the model. |
-| `"recovery"` | Treated as a single-word category, finds Theragun + Hypervolt. |
+| `npm run dev` | Run the server with hot reload (via `tsx`). |
+| `npm run build` | Compile TypeScript to `dist/`. |
+| `npm start` | Run the compiled server (`node dist/src/index.js`). |
+| `npm test` | Run all unit + integration tests with Jest. |
+| `npm run test:coverage` | Same with a coverage report. |
+| `npm run lint` | ESLint over `src` and `tests`. |
+| `npm run format` | Prettier over `src` and `tests`. |
 
-## 7. Example inputs and outputs
+Default port is `3000`. Override via `PORT` and `HOST` in `.env`.
 
-### Example A — keyword query
+## 6. API
 
-Input:
-```
-python main.py "noise cancelling headphones for office use"
-```
+### `GET /health`
 
-Trimmed JSON output (`--json-only`):
 ```json
 {
-  "input": {"raw": "noise cancelling headphones for office use", "kind": "keyword", "value": "noise cancelling headphones for office use"},
+  "status": "ok",
+  "model": "gpt-4o-mini",
+  "catalog_size": 32,
+  "uptime_ms": 18432
+}
+```
+
+### `GET /products/search`
+
+Query params: `q`, `category`, `limit` (1-50, default 10), `page`
+(default 1), `sort` (`relevance` | `price` | `rating` | `name`),
+`order` (`asc` | `desc`).
+
+```bash
+curl 'http://localhost:3000/products/search?q=noise%20cancelling&category=audio&limit=3'
+```
+
+```json
+{
+  "hits": [
+    {
+      "product": {
+        "id": "p-001",
+        "name": "Sony WH-1000XM5",
+        "brand": "Sony",
+        "category": "audio",
+        "price": 399.0,
+        "rating": 4.6,
+        "features": ["active-noise-cancellation", "30h-battery", "..."]
+      },
+      "score": 5.46
+    }
+  ],
+  "total": 4,
+  "page": 1,
+  "limit": 3,
+  "query": { "q": "noise cancelling", "category": "audio", "sort": "relevance", "order": "desc" }
+}
+```
+
+Invalid query params return 400:
+
+```json
+{
+  "error": "validation_error",
+  "details": [{ "path": "sort", "message": "Invalid enum value..." }]
+}
+```
+
+### `POST /recommendations`
+
+Body: `{ "query": string }`.
+
+```bash
+curl -X POST http://localhost:3000/recommendations \
+  -H 'content-type: application/json' \
+  -d '{"query": "noise cancelling headphones for office use"}'
+```
+
+200 response (truncated):
+
+```json
+{
   "recommendation": {
-    "headline": "Sony WH-1000XM5: the office-focus pick",
+    "headline": "Sony WH-1000XM5: best-in-class ANC for office focus",
     "target_product_id": "p-001",
     "target_product_name": "Sony WH-1000XM5",
     "category": "audio",
-    "summary": "The Sony WH-1000XM5 deliver the strongest active noise cancellation in the catalog, with 30 hours of battery and reliable multipoint Bluetooth — a fit for open-plan offices and travel days.",
+    "summary": "The Sony WH-1000XM5 deliver the strongest active noise cancellation in the catalog...",
     "pros": ["class-leading ANC", "30-hour battery", "multipoint pairing"],
     "cons": ["case is bulkier than competitors"],
     "best_for": ["open-plan offices", "frequent travelers"],
     "competitors": [
-      {"product_id": "p-003", "name": "Bose QuietComfort 45", "price": 329.0, "notable": "lighter fit, similar ANC"},
-      {"product_id": "p-002", "name": "Apple AirPods Pro 2", "price": 249.0, "notable": "earbud form factor"}
+      { "product_id": "p-003", "name": "Bose QuietComfort 45", "price": 329.0, "notable": "lighter fit" }
     ],
     "price_note": "Listed at $399 USD on the catalog",
     "confidence": "high"
   },
-  "quality": {"passed": true, "issues": []},
+  "quality": { "passed": true, "issues": [] },
   "tool_calls": [
-    {"tool": "product_search", "input": {"query": "noise cancelling headphones", "category": "audio"}, "output_summary": "5 hits: Sony WH-1000XM5, Apple AirPods Pro 2, Bose QuietComfort 45", "duration_ms": 2},
-    {"tool": "web_fetch_mock", "input": {"url": "https://example-shop.test/p/sony-wh-1000xm5"}, "output_summary": "Sony WH-1000XM5 — Sony (244 chars)", "duration_ms": 1}
-  ]
+    { "tool": "product_search", "input": { "...": "..." }, "output_summary": "4 hits: Sony, Bose, Apple", "duration_ms": 2 }
+  ],
+  "duration_ms": 7432
 }
 ```
 
-### Example B — URL input
+Status codes:
 
-Input:
-```
-python main.py "https://example-shop.test/p/theragun-pro"
+- `200` — recommendation produced (quality may or may not have passed).
+- `400` — request body failed validation (missing/wrong-type `query`).
+- `422` — agent refused: empty string, too short, gibberish.
+- `502` — upstream LLM error (rate limit, 5xx, network).
+- `500` — anything else (the error handler logs the stack).
+
+## 7. How to test / verify
+
+```bash
+npm test                 # all tests
+npm run test:coverage    # with coverage report in coverage/
 ```
 
-Output highlights:
-- `input.kind == "url"`
-- First tool call is `web_fetch_mock` on the submitted URL.
-- Follow-up call is `product_search` for `"recovery"` to find the
-  Hypervolt 2 as a competitor.
-- `recommendation.competitors` includes Hypervolt 2 at $299.
+What's covered:
+
+- **Unit:** `parser` (URL/keyword/category/gibberish/JSON extraction),
+  `productSearch` (relevance, category filter, limit, hit shape),
+  `qualityCheck` (every rule path), and `orchestrator` (happy path,
+  refine-on-bad-draft, refusal, malformed model output) — all with a
+  `FakeLLM` so they run offline.
+- **Integration:** `/health`, `/products/search` (happy path, no-match,
+  pagination, invalid params, empty catalog), and `/recommendations`
+  (happy path, validation failures, agent refusal, upstream error,
+  malformed model output, empty catalog).
+
+Manual scenarios:
+
+| Input | What should happen |
+| --- | --- |
+| `POST /recommendations { "query": "noise cancelling headphones for office use" }` | Multi-step research, Sony/Bose surface, draft passes quality check first try. |
+| `POST /recommendations { "query": "https://example-shop.test/p/sony-wh-1000xm5" }` | Agent fetches the URL first, then searches for similar items. |
+| `POST /recommendations { "query": "  " }` | 422, never hits the model. |
+| `POST /recommendations { "query": "asdfasdf" }` | 422, never hits the model. |
+| `POST /recommendations { "foo": "bar" }` | 400, `validation_error`. |
+| `GET /products/search?q=recovery&category=fitness` | Theragun + Hypervolt + Bowflex surface. |
+| `GET /products/search?sort=junk` | 400, `validation_error`. |
 
 ## 8. Trade-offs and limitations
 
 1. **`web_fetch_mock` is a mock.** It only resolves URLs from the
-   `example-shop.test` host. Wiring up a real fetcher means adding
-   robots.txt respect, content extraction (Readability or similar),
-   caching, and rate limiting. None of that is hard, but it's not in
-   scope here.
-2. **The catalog is tiny.** 18 products is enough to demo ranking and
-   competitor selection. Real catalogs are 5-7 orders of magnitude
-   bigger and you'd want a vector index plus structured filters, not a
-   token-overlap scorer.
+   `example-shop.test` host. A real fetcher means adding robots.txt
+   respect, content extraction (Readability or similar), caching, and
+   rate limiting.
+2. **The catalog is a 32-row JSON file.** Real catalogs are 5-7 orders
+   of magnitude bigger and you'd want a vector index plus structured
+   filters, not a token-overlap scorer. The `CatalogRepository`
+   interface is the seam to plug that in.
 3. **Quality check is rule-based, not editorial.** It catches missing
    fields, short summaries, and hallucinated prices. It doesn't catch
    "the summary is bland", "the headline is clickbait", or "this
@@ -226,40 +326,44 @@ Output highlights:
 4. **Single-target output only.** The schema assumes one target
    product. Comparison articles ("Top 5 ANC headphones") would need a
    different output shape and a different prompt template.
+5. **No auth, no rate limiting.** The API is intentionally minimal —
+   adding `@fastify/rate-limit` and an auth plugin is the obvious next
+   layer once it's deployed anywhere shared.
 
 ## 9. Next steps for production
 
-- Replace `web_fetch_mock` with a real fetcher (httpx + readability +
-  cache). Honor robots.txt, set a reasonable User-Agent, cap content
-  size.
+- Replace `web_fetch_mock` with a real fetcher (undici/got + a
+  readability extractor + cache). Honor robots.txt, set a reasonable
+  User-Agent, cap content size.
 - Replace the keyword scorer with hybrid retrieval: BM25 over name +
-  description, vector over the long-form copy, structured filters for
-  category/price/rating.
+  description, vector embeddings over the long-form copy, structured
+  filters for category/price/rating.
 - Move the prompts into versioned files and run an offline eval set on
   every prompt change. Track quality-check pass rate, hallucinated
   price rate, and editor edit distance.
-- Wrap the orchestrator behind a job queue (Celery / RQ) so a refresh
-  job over 10k items doesn't block the CLI.
-- Add observability beyond the JSON logger: structured traces (OTel),
-  per-stage latency dashboards, cost-per-recommendation tracking.
-- Move secrets to a real secret store. The `.env` file is fine for the
-  test assignment, not for prod.
+- Wrap the orchestrator behind a job queue (BullMQ) so a refresh job
+  over 10k items doesn't tie up the HTTP server.
+- Add observability beyond `pino`: OpenTelemetry traces, per-stage
+  latency dashboards, cost-per-recommendation tracking.
+- Auth + rate limiting + per-tenant quotas at the API boundary.
+- Move secrets to a real secret store. `.env` is fine for local, not
+  for prod.
 
 ## 10. Real-world usage
 
 **Is this in production?** No. This is an interview-scope prototype.
 The interesting questions about production aren't about the agent loop
-- they're about the data, the editorial workflow, and the eval harness,
+— they're about the data, the editorial workflow, and the eval harness,
 none of which are here.
 
 Who could plausibly use something like this once it's productionized:
 
-- **Smaller affiliate-content sites** (think a niche review blog with a
-  catalog of a few thousand SKUs). They already do this work manually
-  and have a thin team. The bar for "useful" is low: get an editor 70%
-  of the way to a publishable draft. Productionizing means a real
-  fetcher, a real catalog index, an eval set drawn from past published
-  pieces, and a human-in-the-loop UI.
+- **Smaller affiliate-content sites** (a niche review blog with a few
+  thousand SKUs). They already do this work manually and have a thin
+  team. The bar for "useful" is low: get an editor 70% of the way to a
+  publishable draft. Productionizing means a real fetcher, a real
+  catalog index, an eval set drawn from past published pieces, and a
+  human-in-the-loop UI.
 - **Marketplace seller tools** (Etsy/Amazon-style). Sellers writing
   listings benefit from competitor-aware drafts. Productionizing here
   means tighter integration with the product taxonomy, brand-safety
@@ -269,8 +373,8 @@ Who could plausibly use something like this once it's productionized:
   brand-voice prompts, legal/claims review, and asset-pipeline hooks
   (image alts, schema.org markup).
 
-The common productionization checklist for any of these:
-real retrieval over a real catalog, a real fetcher with caching and
-respect for robots.txt, an offline eval set with regression tests on
-prompt changes, cost monitoring, a human review UI, prompt and model
+The common productionization checklist for any of these: real retrieval
+over a real catalog, a real fetcher with caching and respect for
+robots.txt, an offline eval set with regression tests on prompt
+changes, cost monitoring, a human review UI, prompt and model
 versioning, and a clear rollback plan when the model gets swapped.
